@@ -2,7 +2,7 @@
 set -euo pipefail
 
 promote() {
-  local base head extra runs run attempt jobs artifact source expected_tree image_id source_commit
+  local base head extra runs run attempt jobs artifact source expected_tree archive_sha image_id source_commit
   [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || return 1
   read -r base head extra <<< "$(git show -s --format=%P HEAD)"
   [[ -n "$base" && -n "$head" && -z "$extra" ]] || return 1
@@ -10,10 +10,9 @@ promote() {
 
   runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
     -f event=pull_request -f status=success -f head_sha="$head" -f per_page=20) || return 1
-  run=$(jq -ce --arg repo "$GITHUB_REPOSITORY" --arg base "$base" --arg head "$head" '
+  run=$(jq -ce --arg repo "$GITHUB_REPOSITORY" --arg head "$head" '
     first(.workflow_runs[] | select(.event == "pull_request" and .conclusion == "success"
-      and .head_repository.full_name == $repo and .head_sha == $head
-      and any(.pull_requests[]; .base.sha == $base and .head.sha == $head)))' <<< "$runs") || return 1
+      and .head_repository.full_name == $repo and .head_sha == $head))' <<< "$runs") || return 1
   attempt=$(jq -er '.run_attempt' <<< "$run") || return 1
   run=$(jq -er '.id' <<< "$run") || return 1
   jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt/jobs?per_page=100") || return 1
@@ -23,7 +22,7 @@ promote() {
   artifact=$(mktemp -d "$RUNNER_TEMP/studysync-pr.XXXXXXXX") || return 1
   gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "studysync-$attempt" --dir "$artifact" || return 1
   source=$(jq -er '.commit | select(test("^[0-9a-f]{40}$"))' "$artifact/provenance.json") || return 1
-  image_id=$(jq -er '.image_id | select(test("^sha256:[0-9a-f]{64}$"))' "$artifact/provenance.json") || return 1
+  archive_sha=$(jq -er '.archive_sha | select(test("^[0-9a-f]{64}$"))' "$artifact/provenance.json") || return 1
   [[ "$(jq -er .tree "$artifact/provenance.json")" == "$expected_tree" ]] || return 1
 
   source_commit=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$source") || return 1
@@ -31,8 +30,10 @@ promote() {
     .tree.sha == $tree and [.parents[].sha] == [$base, $head]
   ' <<< "$source_commit" >/dev/null || return 1
 
+  [[ "$(sha256sum "$artifact/image.tar" | cut -d ' ' -f 1)" == "$archive_sha" ]] || return 1
   docker load --input "$artifact/image.tar" || return 1
-  [[ "$(docker image inspect --format '{{.Id}}' "studysync:$source")" == "$image_id" ]] || return 1
+  image_id=$(docker image inspect --format '{{.Id}}' "studysync:$source") || return 1
+  [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   docker tag "studysync:$source" "studysync:$GITHUB_SHA" || return 1
   printf 'Promoting smoke-tested image from PR CI run %s, attempt %s\n' "$run" "$attempt"
   printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"

@@ -53,9 +53,11 @@ jobs:
         run: |
           artifact="$RUNNER_TEMP/studysync-pr"
           mkdir -p "$artifact"
+          test "$(docker image inspect --format '{{.Id}}' "studysync:$GITHUB_SHA")" = "$TESTED_IMAGE_ID"
           docker save --output "$artifact/image.tar" "studysync:$GITHUB_SHA"
+          archive_sha=$(sha256sum "$artifact/image.tar" | cut -d ' ' -f 1)
           jq -n --arg commit "$GITHUB_SHA" --arg tree "$(git rev-parse HEAD^{tree})" \
-            --arg image_id "$TESTED_IMAGE_ID" '{commit:$commit, tree:$tree, image_id:$image_id}' \
+            --arg archive_sha "$archive_sha" '{commit:$commit, tree:$tree, archive_sha:$archive_sha}' \
             > "$artifact/provenance.json"
       - name: Upload the tested PR image
         if: steps.package.outcome == 'success'
@@ -110,6 +112,7 @@ jobs:
           ruby-version: '3.4'
       - run: gem install kamal --version 2.12.0 --no-document
       - name: Push the tested image to the runner registry
+        id: registry
         env:
           KAMAL_HOST: 127.0.0.1
           TESTED_IMAGE_ID: ${{ steps.promotion.outputs.image_id || steps.fallback.outputs.image_id }}
@@ -119,14 +122,18 @@ jobs:
           test "$(docker image inspect --format '{{.Id}}' "$image")" = "$TESTED_IMAGE_ID"
           kamal registry setup
           docker tag "$image" "localhost:5555/$image"
-          docker push "localhost:5555/$image"
+          push_log=$(docker push "localhost:5555/$image")
+          printf '%s\n' "$push_log"
+          digest=$(awk '$2 == "digest:" { print $3 }' <<< "$push_log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
       - name: Require Go CI for this SHA
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/wait-go-ci.sh
       - name: Deploy and verify StudySync
         env:
-          TESTED_IMAGE_ID: ${{ steps.promotion.outputs.image_id || steps.fallback.outputs.image_id }}
+          PUSHED_DIGEST: ${{ steps.registry.outputs.digest }}
           KAMAL_HOST: ${{ vars.KAMAL_HOST }}
           KAMAL_SSH_USER: ${{ vars.KAMAL_SSH_USER }}
           KAMAL_KNOWN_HOSTS: ${{ vars.KAMAL_KNOWN_HOSTS }}
@@ -143,7 +150,7 @@ jobs:
           : "${KAMAL_KNOWN_HOSTS:?Set the verified production host key}"
           : "${KAMAL_SSH_PRIVATE_KEY:?Set the production deploy key}"
           : "${GEMINI_API_KEY:?Set the production Gemini key}"
-          : "${TESTED_IMAGE_ID:?Smoke test must record the image ID}"
+          : "${PUSHED_DIGEST:?Registry push must record the image digest}"
 
           umask 077
           mkdir -p ~/.ssh
@@ -159,9 +166,15 @@ jobs:
           cp .kamal/secrets.example .kamal/secrets
 
           kamal redeploy --skip-push --version="$GITHUB_SHA"
-          running_image=$(ssh -o BatchMode=yes -- "$KAMAL_SSH_USER@$KAMAL_HOST" \
-            "docker inspect --format '{{.State.Running}} {{.Config.Image}} {{.Image}}' studysync-web-$GITHUB_SHA")
-          test "$running_image" = "true localhost:5555/studysync:$GITHUB_SHA $TESTED_IMAGE_ID"
+          running_digests=$(ssh -o BatchMode=yes -- "$KAMAL_SSH_USER@$KAMAL_HOST" "bash -s -- $GITHUB_SHA" <<'BASH'
+          set -euo pipefail
+          release=$1
+          read -r running tag id <<< "$(docker inspect --format '{{.State.Running}} {{.Config.Image}} {{.Image}}' "studysync-web-$release")"
+          test "$running $tag" = "true localhost:5555/studysync:$release"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$id"
+          BASH
+          )
+          grep -Fxq "localhost:5555/studysync@$PUSHED_DIGEST" <<< "$running_digests"
           for site in https://studysync.me https://www.studysync.me; do
             test "$(curl -fsS --max-time 10 --retry 3 "$site/up")" = ok
           done
