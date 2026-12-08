@@ -26,21 +26,17 @@ jobs:
       - run: go test -race ./...
 
   docker:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t studysync .
       - name: smoke test
-        run: |
-          docker run -d --name studysync -p 6767:6767 studysync -seed
-          curl -fsS --retry 30 --retry-all-errors --retry-delay 1 http://localhost:6767/up
-          curl -fsS http://localhost:6767/ | grep -q "Calc II Problem Nights"
-      - if: failure()
-        run: docker logs studysync
+        run: bash .github/scripts/smoke-image.sh studysync
 
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true'
-    needs: [test, docker]
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 25
     concurrency:
@@ -54,8 +50,21 @@ jobs:
         with:
           ruby-version: '3.4'
       - run: gem install kamal --version 2.12.0 --no-document
+      - name: Build and push SHA image
+        env:
+          # Kamal loads its host configuration even for a local-only build.
+          KAMAL_HOST: 127.0.0.1
+        run: kamal build push --version="$GITHUB_SHA"
+      - name: Smoke-test SHA image
+        id: smoke
+        run: |
+          image="localhost:5555/studysync:$GITHUB_SHA"
+          docker pull "$image"
+          tested_image=$(bash .github/scripts/smoke-image.sh "$image")
+          printf 'image_id=%s\n' "$tested_image" >> "$GITHUB_OUTPUT"
       - name: Deploy and verify StudySync
         env:
+          TESTED_IMAGE_ID: ${{ steps.smoke.outputs.image_id }}
           KAMAL_HOST: ${{ vars.KAMAL_HOST }}
           KAMAL_SSH_USER: ${{ vars.KAMAL_SSH_USER }}
           KAMAL_KNOWN_HOSTS: ${{ vars.KAMAL_KNOWN_HOSTS }}
@@ -72,6 +81,7 @@ jobs:
           : "${KAMAL_KNOWN_HOSTS:?Set the verified production host key}"
           : "${KAMAL_SSH_PRIVATE_KEY:?Set the production deploy key}"
           : "${GEMINI_API_KEY:?Set the production Gemini key}"
+          : "${TESTED_IMAGE_ID:?Smoke test must record the image ID}"
 
           umask 077
           mkdir -p ~/.ssh
@@ -86,10 +96,10 @@ jobs:
           EOF
           cp .kamal/secrets.example .kamal/secrets
 
-          kamal redeploy --version="$GITHUB_SHA"
+          kamal redeploy --skip-push --version="$GITHUB_SHA"
           running_image=$(ssh -o BatchMode=yes -- "$KAMAL_SSH_USER@$KAMAL_HOST" \
-            "docker inspect --format '{{.State.Running}} {{.Config.Image}}' studysync-web-$GITHUB_SHA")
-          test "$running_image" = "true localhost:5555/studysync:$GITHUB_SHA"
+            "docker inspect --format '{{.State.Running}} {{.Config.Image}} {{.Image}}' studysync-web-$GITHUB_SHA")
+          test "$running_image" = "true localhost:5555/studysync:$GITHUB_SHA $TESTED_IMAGE_ID"
           for site in https://studysync.me https://www.studysync.me; do
             test "$(curl -fsS --max-time 10 --retry 3 "$site/up")" = ok
           done
