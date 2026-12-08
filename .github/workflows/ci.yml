@@ -26,17 +26,44 @@ jobs:
       - run: go test -race ./...
 
   docker:
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true') }}
     runs-on: ubuntu-latest
+    outputs:
+      image_id: ${{ steps.smoke.outputs.image_id }}
     steps:
       - uses: actions/checkout@v7
-      - run: docker build -t studysync .
-      - name: smoke test
-        run: bash .github/scripts/smoke-image.sh studysync
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build SHA image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: studysync:${{ github.sha }}
+          labels: service=studysync
+          cache-from: type=gha,scope=studysync-amd64,version=2,timeout=20s
+          cache-to: type=gha,scope=studysync-amd64,version=2,mode=max,ignore-error=true,timeout=20s
+      - name: Smoke-test SHA image
+        id: smoke
+        run: |
+          tested_image=$(bash .github/scripts/smoke-image.sh "studysync:$GITHUB_SHA")
+          printf 'image_id=%s\n' "$tested_image" >> "$GITHUB_OUTPUT"
+      - name: Package the tested image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true'
+        id: package
+        run: docker save --output "$RUNNER_TEMP/studysync.tar" "studysync:$GITHUB_SHA"
+      - name: Upload the tested image
+        if: steps.package.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: studysync-${{ github.sha }}
+          path: ${{ runner.temp }}/studysync.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
 
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true'
-    needs: test
+    needs: [test, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     concurrency:
@@ -50,21 +77,26 @@ jobs:
         with:
           ruby-version: '3.4'
       - run: gem install kamal --version 2.12.0 --no-document
-      - name: Build and push SHA image
+      - name: Download the tested image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: studysync-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - name: Push the tested image to the runner registry
         env:
-          # Kamal loads its host configuration even for a local-only build.
           KAMAL_HOST: 127.0.0.1
-        run: kamal build push --version="$GITHUB_SHA"
-      - name: Smoke-test SHA image
-        id: smoke
+          TESTED_IMAGE_ID: ${{ needs.docker.outputs.image_id }}
         run: |
-          image="localhost:5555/studysync:$GITHUB_SHA"
-          docker pull "$image"
-          tested_image=$(bash .github/scripts/smoke-image.sh "$image")
-          printf 'image_id=%s\n' "$tested_image" >> "$GITHUB_OUTPUT"
+          : "${TESTED_IMAGE_ID:?Smoke test must record the image ID}"
+          docker load --input "$RUNNER_TEMP/studysync.tar"
+          image="studysync:$GITHUB_SHA"
+          test "$(docker image inspect --format '{{.Id}}' "$image")" = "$TESTED_IMAGE_ID"
+          kamal registry setup
+          docker tag "$image" "localhost:5555/$image"
+          docker push "localhost:5555/$image"
       - name: Deploy and verify StudySync
         env:
-          TESTED_IMAGE_ID: ${{ steps.smoke.outputs.image_id }}
+          TESTED_IMAGE_ID: ${{ needs.docker.outputs.image_id }}
           KAMAL_HOST: ${{ vars.KAMAL_HOST }}
           KAMAL_SSH_USER: ${{ vars.KAMAL_SSH_USER }}
           KAMAL_KNOWN_HOSTS: ${{ vars.KAMAL_KNOWN_HOSTS }}
