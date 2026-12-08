@@ -26,9 +26,8 @@ jobs:
       - run: go test -race ./...
 
   docker:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true') }}
     runs-on: ubuntu-latest
-    outputs:
-      image_id: ${{ steps.smoke.outputs.image_id }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -46,57 +45,88 @@ jobs:
         run: |
           tested_image=$(bash .github/scripts/smoke-image.sh "studysync:$GITHUB_SHA")
           printf 'image_id=%s\n' "$tested_image" >> "$GITHUB_OUTPUT"
-      - name: Package the tested image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true'
+      - name: Package the tested PR image
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         id: package
-        run: docker save --output "$RUNNER_TEMP/studysync.tar" "studysync:$GITHUB_SHA"
-      - name: Upload the tested image
+        env:
+          TESTED_IMAGE_ID: ${{ steps.smoke.outputs.image_id }}
+        run: |
+          artifact="$RUNNER_TEMP/studysync-pr"
+          mkdir -p "$artifact"
+          docker save --output "$artifact/image.tar" "studysync:$GITHUB_SHA"
+          jq -n --arg commit "$GITHUB_SHA" --arg tree "$(git rev-parse HEAD^{tree})" \
+            --arg image_id "$TESTED_IMAGE_ID" '{commit:$commit, tree:$tree, image_id:$image_id}' \
+            > "$artifact/provenance.json"
+      - name: Upload the tested PR image
         if: steps.package.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: studysync-${{ github.sha }}
-          path: ${{ runner.temp }}/studysync.tar
+          name: studysync-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/studysync-pr/
           compression-level: 0
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
-          overwrite: true
 
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true'
-    needs: [test, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
     concurrency:
       group: studysync-production
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - name: Try the tested PR image
+        id: promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/use-pr-image.sh
+      - if: steps.promotion.outputs.image_id == ''
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build fallback SHA image
+        if: steps.promotion.outputs.image_id == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: studysync:${{ github.sha }}
+          labels: service=studysync
+          cache-from: type=gha,scope=studysync-amd64,version=2,timeout=20s
+          cache-to: type=gha,scope=studysync-amd64,version=2,mode=max,ignore-error=true,timeout=20s
+      - name: Smoke-test fallback SHA image
+        if: steps.promotion.outputs.image_id == ''
+        id: fallback
+        run: |
+          tested_image=$(bash .github/scripts/smoke-image.sh "studysync:$GITHUB_SHA")
+          printf 'image_id=%s\n' "$tested_image" >> "$GITHUB_OUTPUT"
       - uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
         with:
           ruby-version: '3.4'
       - run: gem install kamal --version 2.12.0 --no-document
-      - name: Download the tested image
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: studysync-${{ github.sha }}
-          path: ${{ runner.temp }}
       - name: Push the tested image to the runner registry
         env:
           KAMAL_HOST: 127.0.0.1
-          TESTED_IMAGE_ID: ${{ needs.docker.outputs.image_id }}
+          TESTED_IMAGE_ID: ${{ steps.promotion.outputs.image_id || steps.fallback.outputs.image_id }}
         run: |
           : "${TESTED_IMAGE_ID:?Smoke test must record the image ID}"
-          docker load --input "$RUNNER_TEMP/studysync.tar"
           image="studysync:$GITHUB_SHA"
           test "$(docker image inspect --format '{{.Id}}' "$image")" = "$TESTED_IMAGE_ID"
           kamal registry setup
           docker tag "$image" "localhost:5555/$image"
           docker push "localhost:5555/$image"
+      - name: Require Go CI for this SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/wait-go-ci.sh
       - name: Deploy and verify StudySync
         env:
-          TESTED_IMAGE_ID: ${{ needs.docker.outputs.image_id }}
+          TESTED_IMAGE_ID: ${{ steps.promotion.outputs.image_id || steps.fallback.outputs.image_id }}
           KAMAL_HOST: ${{ vars.KAMAL_HOST }}
           KAMAL_SSH_USER: ${{ vars.KAMAL_SSH_USER }}
           KAMAL_KNOWN_HOSTS: ${{ vars.KAMAL_KNOWN_HOSTS }}
