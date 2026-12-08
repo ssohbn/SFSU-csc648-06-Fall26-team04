@@ -30,7 +30,8 @@ promote() {
     .tree.sha == $tree and [.parents[].sha] == [$base, $head]
   ' <<< "$source_commit" >/dev/null || return 1
 
-  verification=$(gh attestation verify "$artifact/image.tar" --repo "$GITHUB_REPOSITORY" \
+  verification=$(gh attestation verify "$artifact/image.tar" --bundle "$artifact/attestation.jsonl" \
+    --repo "$GITHUB_REPOSITORY" \
     --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --signer-digest "$source" \
     --source-digest "$source" --source-ref "$ref" --deny-self-hosted-runners --format json) || return 1
   jq -e --arg run "https://github.com/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt" '

@@ -68,6 +68,11 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/studysync-pr/image.tar
+      - name: Include the signed bundle
+        if: steps.attestation.outcome == 'success'
+        env:
+          BUNDLE_PATH: ${{ steps.attestation.outputs.bundle-path }}
+        run: cp "$BUNDLE_PATH" "$RUNNER_TEMP/studysync-pr/attestation.jsonl"
       - name: Upload the tested PR image
         if: steps.attestation.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -94,11 +99,21 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Try the tested PR image
+      - uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
+        with:
+          ruby-version: '3.4'
+      - name: Prepare Kamal and try the tested PR image
         id: promotion
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/use-pr-image.sh
+        run: |
+          gem install kamal --version 2.12.0 --no-document &
+          gem_pid=$!
+          docker pull registry:3 &
+          registry_pid=$!
+          bash .github/scripts/use-pr-image.sh
+          wait "$gem_pid"
+          wait "$registry_pid"
       - if: steps.promotion.outputs.image_id == ''
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build fallback SHA image
@@ -117,10 +132,6 @@ jobs:
         run: |
           tested_image=$(bash .github/scripts/smoke-image.sh "studysync:$GITHUB_SHA")
           printf 'image_id=%s\n' "$tested_image" >> "$GITHUB_OUTPUT"
-      - uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
-        with:
-          ruby-version: '3.4'
-      - run: gem install kamal --version 2.12.0 --no-document
       - name: Push the tested image to the runner registry
         id: registry
         env:
