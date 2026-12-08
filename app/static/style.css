@@ -1155,6 +1155,26 @@ span.tile:hover {
     top: 24px;
     height: calc(100vh - 116px);
     min-height: 460px;
+    display: flex;
+    flex-direction: column;
+}
+
+.home-map > .map {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 0;
+}
+
+.online-groups-count {
+    flex: 0 0 auto;
+    margin-top: 12px;
+    padding: 10px 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
 }
 
 .home-search .lead {

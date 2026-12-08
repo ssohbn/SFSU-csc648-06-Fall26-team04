@@ -51,7 +51,14 @@
 		const results = document.getElementById('search-results');
 		const byCard = new Map();
 		let active = null;
+		const onlineCount = document.getElementById('online-groups-count');
 		const draw = (animate) => {
+			// count groups that don't have a map pin
+			if (onlineCount) {
+				const count = results.querySelectorAll('.card:not([data-lat])').length;
+				onlineCount.textContent = count ? `Online groups: ${count}` : '';
+				onlineCount.hidden = count === 0;
+			}
 			if (section.hidden) return;
 			byCard.forEach((m) => m.remove());
 			byCard.clear();
