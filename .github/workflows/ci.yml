@@ -37,3 +37,64 @@ jobs:
           curl -fsS http://localhost:6767/ | grep -q "Calc II Problem Nights"
       - if: failure()
         run: docker logs studysync
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true'
+    needs: [test, docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: production
+      url: https://studysync.me
+    concurrency:
+      group: studysync-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
+        with:
+          ruby-version: '3.4'
+      - run: gem install kamal --version 2.12.0 --no-document
+      - name: Deploy and verify StudySync
+        env:
+          KAMAL_HOST: ${{ vars.KAMAL_HOST }}
+          KAMAL_SSH_USER: ${{ vars.KAMAL_SSH_USER }}
+          KAMAL_KNOWN_HOSTS: ${{ vars.KAMAL_KNOWN_HOSTS }}
+          KAMAL_SSH_PRIVATE_KEY: ${{ secrets.KAMAL_SSH_PRIVATE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          main_ref=$(git ls-remote --exit-code --refs origin refs/heads/main)
+          if [[ "${main_ref%%$'\t'*}" != "$GITHUB_SHA" ]]; then
+            echo "::error::This commit has been superseded on main."
+            exit 1
+          fi
+          : "${KAMAL_HOST:?Set the production host}"
+          : "${KAMAL_SSH_USER:?Set the production SSH user}"
+          : "${KAMAL_KNOWN_HOSTS:?Set the verified production host key}"
+          : "${KAMAL_SSH_PRIVATE_KEY:?Set the production deploy key}"
+          : "${GEMINI_API_KEY:?Set the production Gemini key}"
+
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$KAMAL_SSH_PRIVATE_KEY" > ~/.ssh/studysync
+          printf '%s\n' "$KAMAL_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<'EOF'
+          Host *
+            IdentityFile ~/.ssh/studysync
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ForwardAgent no
+          EOF
+          cp .kamal/secrets.example .kamal/secrets
+
+          kamal redeploy --version="$GITHUB_SHA"
+          running_image=$(ssh -o BatchMode=yes -- "$KAMAL_SSH_USER@$KAMAL_HOST" \
+            "docker inspect --format '{{.State.Running}} {{.Config.Image}}' studysync-web-$GITHUB_SHA")
+          test "$running_image" = "true localhost:5555/studysync:$GITHUB_SHA"
+          for site in https://studysync.me https://www.studysync.me; do
+            test "$(curl -fsS --max-time 10 --retry 3 "$site/up")" = ok
+          done
+          home=$(curl -fsS --max-time 10 https://studysync.me/)
+          [[ "$home" == *'id="results-count"'* ]]

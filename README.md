@@ -63,6 +63,27 @@ kamal app logs  # the first boot prints the demo account password
 - kamal deploys the last commit, not uncommitted changes.
 - the image is built for amd64, change ``builder.arch`` if the server is arm64.
 
+### deploy from main
+
+The `deploy` job runs after Go tests and the Docker smoke test pass. It uses
+the existing Kamal proxy and SQLite volume, then checks the running image SHA
+and the public site. Set up the credentials before enabling it.
+
+1. In GitHub Settings → Environments, create `production` and allow deployments
+   from the `main` branch only.
+2. In that environment, set `KAMAL_HOST`, `KAMAL_SSH_USER`, and
+   `KAMAL_KNOWN_HOSTS` to the server address, Kamal SSH account, and verified
+   SSH known-hosts entry for that address. Add `KAMAL_SSH_PRIVATE_KEY` and
+   `GEMINI_API_KEY` as environment secrets. Use a dedicated CI SSH key for that
+   account. Kamal uses SSH forwarding to the runner's local image registry.
+3. Set the repository Actions variable `STUDYSYNC_AUTO_DEPLOY` to `true`. The
+   next push to `main` runs the deploy after CI passes. A rerun can deploy the
+   same commit while it is still the tip of `main`.
+
+To pause new deploys, set `STUDYSYNC_AUTO_DEPLOY` to `false`. Let any active
+deploy finish before using `kamal rollback <previous-sha>` from the deploy
+shell. Rollback switches the app image and uses the existing SQLite volume.
+
 ## tests
 ``cd app && go test ./...``
 
