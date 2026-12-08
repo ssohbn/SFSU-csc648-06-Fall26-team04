@@ -2,7 +2,7 @@
 set -euo pipefail
 
 promote() {
-  local base head extra runs run attempt jobs artifact source expected_tree archive_sha image_id source_commit
+  local base head extra runs run attempt jobs artifact source expected_tree ref image_id source_commit verification
   [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || return 1
   read -r base head extra <<< "$(git show -s --format=%P HEAD)"
   [[ -n "$base" && -n "$head" && -z "$extra" ]] || return 1
@@ -22,7 +22,7 @@ promote() {
   artifact=$(mktemp -d "$RUNNER_TEMP/studysync-pr.XXXXXXXX") || return 1
   gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "studysync-$attempt" --dir "$artifact" || return 1
   source=$(jq -er '.commit | select(test("^[0-9a-f]{40}$"))' "$artifact/provenance.json") || return 1
-  archive_sha=$(jq -er '.archive_sha | select(test("^[0-9a-f]{64}$"))' "$artifact/provenance.json") || return 1
+  ref=$(jq -er '.ref | select(test("^refs/pull/[0-9]+/merge$"))' "$artifact/provenance.json") || return 1
   [[ "$(jq -er .tree "$artifact/provenance.json")" == "$expected_tree" ]] || return 1
 
   source_commit=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$source") || return 1
@@ -30,7 +30,12 @@ promote() {
     .tree.sha == $tree and [.parents[].sha] == [$base, $head]
   ' <<< "$source_commit" >/dev/null || return 1
 
-  [[ "$(sha256sum "$artifact/image.tar" | cut -d ' ' -f 1)" == "$archive_sha" ]] || return 1
+  verification=$(gh attestation verify "$artifact/image.tar" --repo "$GITHUB_REPOSITORY" \
+    --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --signer-digest "$source" \
+    --source-digest "$source" --source-ref "$ref" --deny-self-hosted-runners --format json) || return 1
+  jq -e --arg run "https://github.com/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt" '
+    any(.[]; .verificationResult.statement.predicate.runDetails.metadata.invocationId == $run)
+  ' <<< "$verification" >/dev/null || return 1
   docker load --input "$artifact/image.tar" || return 1
   image_id=$(docker image inspect --format '{{.Id}}' "studysync:$source") || return 1
   [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1

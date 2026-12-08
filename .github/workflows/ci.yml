@@ -28,6 +28,10 @@ jobs:
   docker:
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.STUDYSYNC_AUTO_DEPLOY == 'true') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -55,12 +59,17 @@ jobs:
           mkdir -p "$artifact"
           test "$(docker image inspect --format '{{.Id}}' "studysync:$GITHUB_SHA")" = "$TESTED_IMAGE_ID"
           docker save --output "$artifact/image.tar" "studysync:$GITHUB_SHA"
-          archive_sha=$(sha256sum "$artifact/image.tar" | cut -d ' ' -f 1)
           jq -n --arg commit "$GITHUB_SHA" --arg tree "$(git rev-parse HEAD^{tree})" \
-            --arg archive_sha "$archive_sha" '{commit:$commit, tree:$tree, archive_sha:$archive_sha}' \
+            --arg ref "$GITHUB_REF" '{commit:$commit, tree:$tree, ref:$ref}' \
             > "$artifact/provenance.json"
-      - name: Upload the tested PR image
+      - name: Attest the tested PR image
         if: steps.package.outcome == 'success'
+        id: attestation
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/studysync-pr/image.tar
+      - name: Upload the tested PR image
+        if: steps.attestation.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: studysync-${{ github.run_attempt }}
@@ -75,6 +84,7 @@ jobs:
     timeout-minutes: 25
     permissions:
       actions: read
+      attestations: read
       contents: read
     concurrency:
       group: studysync-production
