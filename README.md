@@ -69,13 +69,13 @@ The `deploy` job runs after Go tests and the Docker smoke test pass. It uses
 the existing Kamal proxy and SQLite volume, then checks the running image SHA
 and the public site. Set up the credentials before enabling it.
 
-1. In GitHub Settings → Environments, create `production` and allow deployments
-   from the `main` branch only.
-2. In that environment, set `KAMAL_HOST`, `KAMAL_SSH_USER`, and
-   `KAMAL_KNOWN_HOSTS` to the server address, Kamal SSH account, and verified
-   SSH known-hosts entry for that address. Add `KAMAL_SSH_PRIVATE_KEY` and
-   `GEMINI_API_KEY` as environment secrets. Use a dedicated CI SSH key for that
-   account. Kamal uses SSH forwarding to the runner's local image registry.
+1. In GitHub Settings → Secrets and variables → Actions, create the repository
+   variables `KAMAL_HOST`, `KAMAL_SSH_USER`, and `KAMAL_KNOWN_HOSTS` for the
+   server address, SSH account, and verified host key for that address.
+2. Create the repository secrets `KAMAL_SSH_PRIVATE_KEY` and `GEMINI_API_KEY`.
+   Use a dedicated CI SSH key. Kamal uses SSH forwarding to the runner's local
+   image registry. A collaborator who can push a workflow to this repository
+   can use these secrets, so treat repository write access as production access.
 3. Set the repository Actions variable `STUDYSYNC_AUTO_DEPLOY` to `true`. The
    next push to `main` runs the deploy after CI passes. A rerun can deploy the
    same commit while it is still the tip of `main`.
