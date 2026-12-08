@@ -3,10 +3,10 @@
 FROM golang:1.26-trixie AS build
 WORKDIR /src
 COPY app/go.mod app/go.sum ./
-RUN go mod download
+# Keep the compiled Cgo dependencies in a layer that CI can restore.
+RUN go mod download && CGO_ENABLED=1 go build -trimpath github.com/mattn/go-sqlite3 golang.org/x/crypto/bcrypt
 COPY app/ ./
-RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/site . && mkdir /out/data
+RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/site . && mkdir /out/data
 
 FROM gcr.io/distroless/base-debian13:nonroot
 COPY --from=build /out/site /app/site
