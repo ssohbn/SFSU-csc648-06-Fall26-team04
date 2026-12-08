@@ -3,6 +3,7 @@ set -euo pipefail
 
 promote() {
   local base head extra runs run attempt jobs artifact source expected_tree ref image_id source_commit verification
+  local scratch trusted_root trust_pid downloaded=false
   [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || return 1
   read -r base head extra <<< "$(git show -s --format=%P HEAD)"
   [[ -n "$base" && -n "$head" && -z "$extra" ]] || return 1
@@ -19,8 +20,17 @@ promote() {
   jq -e '[.jobs[] | select(.name == "test" or .name == "docker") | .conclusion]
     == ["success", "success"]' <<< "$jobs" >/dev/null || return 1
 
-  artifact=$(mktemp -d "$RUNNER_TEMP/studysync-pr.XXXXXXXX") || return 1
-  gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "studysync-$attempt" --dir "$artifact" || return 1
+  scratch=$(mktemp -d "$RUNNER_TEMP/studysync-pr.XXXXXXXX") || return 1
+  artifact="$scratch/artifact"
+  trusted_root="$scratch/trusted-root.jsonl"
+  mkdir "$artifact" || return 1
+  gh attestation trusted-root > "$trusted_root" &
+  trust_pid=$!
+  if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "studysync-$attempt" --dir "$artifact"; then
+    downloaded=true
+  fi
+  wait "$trust_pid" || return 1
+  [[ "$downloaded" == true ]] || return 1
   source=$(jq -er '.commit | select(test("^[0-9a-f]{40}$"))' "$artifact/provenance.json") || return 1
   ref=$(jq -er '.ref | select(test("^refs/pull/[0-9]+/merge$"))' "$artifact/provenance.json") || return 1
   [[ "$(jq -er .tree "$artifact/provenance.json")" == "$expected_tree" ]] || return 1
@@ -31,7 +41,7 @@ promote() {
   ' <<< "$source_commit" >/dev/null || return 1
 
   verification=$(gh attestation verify "$artifact/image.tar" --bundle "$artifact/attestation.jsonl" \
-    --repo "$GITHUB_REPOSITORY" \
+    --custom-trusted-root "$trusted_root" --repo "$GITHUB_REPOSITORY" \
     --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --signer-digest "$source" \
     --source-digest "$source" --source-ref "$ref" --deny-self-hosted-runners --format json) || return 1
   jq -e --arg run "https://github.com/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt" '
